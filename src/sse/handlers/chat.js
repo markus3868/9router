@@ -29,6 +29,7 @@ import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
+import { gateDepth, getQueueMaxWaitMs, isWaitableRateLimit, pauseGate, waitForGate } from "../services/rateLimitGate.js";
 
 /**
  * Handle chat completion request
@@ -290,6 +291,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   let lastError = null;
   let lastStatus = null;
   let lastHeaders = null;
+  // Rate-limit queue (off unless configured): one deadline covers every wait of this request.
+  const queueMaxWaitMs = getQueueMaxWaitMs(provider);
+  const queueDeadline = Date.now() + queueMaxWaitMs;
+  let rateLimitedResponse = null;
 
   while (true) {
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
@@ -310,6 +315,21 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders);
     }
 
+    if (queueMaxWaitMs > 0) {
+      const waitStart = Date.now();
+      const outcome = await waitForGate(credentials.connectionId, { key: apiKey || "local", deadline: queueDeadline, signal: request?.signal });
+      const waitedMs = Date.now() - waitStart;
+      if (waitedMs > 1000 || outcome !== "ready") {
+        log.info("QUEUE", `${apiKey ? log.maskKey(apiKey) : "local"} | ${provider}/${model} | ${outcome} after ${(waitedMs / 1000).toFixed(1)}s | ${gateDepth(credentials.connectionId)} waiting`);
+      }
+      if (outcome === "aborted") return errorResponse(499, "Client closed request");
+      if (outcome === "timeout") {
+        if (rateLimitedResponse) return rateLimitedResponse;
+        const retryAfter = new Date(Date.now() + 10_000).toISOString();
+        return unavailableResponse(HTTP_STATUS.RATE_LIMITED, `[${provider}/${model}] Rate limited, queue wait exceeded`, retryAfter, "reset after 10s");
+      }
+    }
+
     // Account selection shown in the unified "▶" line (acc:...)
     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
 
@@ -326,8 +346,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     // Use shared chatCore
     const chatSettings = await getSettings();
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
+    const sentAt = Date.now();
     const result = await handleChatCore({
-      body: { ...body, model: `${provider}/${model}` },
+      // The core mutates nested fields; a queued retry must start from the client's body.
+      body: { ...(queueMaxWaitMs > 0 ? structuredClone(body) : body), model: `${provider}/${model}` },
       modelInfo: { provider, model },
       credentials: refreshedCredentials,
       log,
@@ -374,6 +396,14 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     });
 
     if (result.success) return result.response;
+
+    // Transient account-wide 429: pause the account and retry this request in turn.
+    // No model lock, so other keys queue instead of being rejected.
+    if (queueMaxWaitMs > 0 && isWaitableRateLimit(result)) {
+      pauseGate(credentials.connectionId, sentAt);
+      rateLimitedResponse = result.response;
+      continue;
+    }
 
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
     let quotaResetMs = null;
