@@ -29,7 +29,7 @@ import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
-import { gateDepth, getQueueMaxWaitMs, isWaitableRateLimit, pauseGate, waitForGate } from "../services/rateLimitGate.js";
+import { gateDepth, getQueueMaxWaitMs, isWaitableRateLimit, pauseGate, resumeGate, waitForGate } from "../services/rateLimitGate.js";
 
 /**
  * Handle chat completion request
@@ -395,12 +395,14 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
     });
 
+    if (queueMaxWaitMs > 0 && !isWaitableRateLimit(result)) resumeGate(credentials.connectionId, sentAt);
     if (result.success) return result.response;
 
     // Transient account-wide 429: pause the account and retry this request in turn.
     // No model lock, so other keys queue instead of being rejected.
     if (queueMaxWaitMs > 0 && isWaitableRateLimit(result)) {
-      pauseGate(credentials.connectionId, sentAt);
+      const retryAfterMs = Number(result.response?.headers?.get("retry-after")) * 1000 || 0;
+      pauseGate(credentials.connectionId, sentAt, retryAfterMs);
       rateLimitedResponse = result.response;
       continue;
     }

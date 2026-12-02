@@ -1,22 +1,31 @@
 // Holds requests while an upstream account is rate limited (429), then releases them
-// one at a time, fairly across API keys, instead of failing every client at once.
+// fairly across API keys instead of failing every client at once.
 // Opt-in through CODEX_QUEUE_MAX_WAIT_SECONDS; unset or 0 = off.
+//
+// After a 429 the account rests for a short fixed pause, then one request probes it.
+// A rejected probe starts another pause of the same length; an accepted one ends the
+// episode and the backlog drains at the release gap.
 
-const PAUSE_BASE_MS = 8_000;
-const PAUSE_MAX_MS = 20_000;
-// Spacing between released requests. A 429 normally arrives well within it, so each
-// release also probes whether the account has recovered.
-const RELEASE_GAP_MS = 3_000;
-// Quiet time after which the next 429 counts as a new episode.
-const EPISODE_RESET_MS = 60_000;
+import * as log from "../utils/logger.js";
+
+const DEFAULT_PAUSE_MS = 2_000;
+const DEFAULT_GAP_MS = 500;
+// Longest upstream Retry-After worth honouring; anything above is treated as the default.
+const MAX_RETRY_AFTER_MS = 30_000;
+// A probe with no verdict after this long counts as accepted (most 429s answer in under a second).
+const PROBE_TIMEOUT_MS = 1_500;
 
 // Route bundles can each get their own module instance; the gate must be shared.
 const gates = (globalThis.__9rRateLimitGates ??= new Map());
 
+function setting(name, fallback) {
+  const raw = process.env[name];
+  const value = raw ? Number(raw) : NaN;
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
 export function getQueueMaxWaitMs(provider) {
-  if (provider !== "codex") return 0;
-  const seconds = Number(process.env.CODEX_QUEUE_MAX_WAIT_SECONDS);
-  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0;
+  return provider === "codex" ? setting("CODEX_QUEUE_MAX_WAIT_SECONDS", 0) * 1000 : 0;
 }
 
 // Plan quota exhaustion lasts hours: waiting cannot help, so it keeps the account lock.
@@ -27,10 +36,16 @@ export function isWaitableRateLimit(result) {
 function getGate(connectionId) {
   let gate = gates.get(connectionId);
   if (!gate) {
-    gate = { pausedAt: 0, pausedUntil: 0, pauseMs: 0, nextReleaseAt: 0, waiting: [], served: new Map(), timer: null };
+    gate = { pausedAt: 0, blockedUntil: 0, episode: null, waiting: [], served: new Map(), timer: null };
     gates.set(connectionId, gate);
   }
   return gate;
+}
+
+// Marks one request as sent. During an episode it is the probe: hold the rest for its verdict.
+function markSent(gate) {
+  if (gate.episode) gate.episode.probes++;
+  gate.blockedUntil = Date.now() + (gate.episode ? PROBE_TIMEOUT_MS : setting("CODEX_QUEUE_GAP_MS", DEFAULT_GAP_MS));
 }
 
 // Next waiter: the key served least recently, oldest request first within that key.
@@ -50,25 +65,35 @@ function schedule(gate) {
     gate.served.clear();
     return;
   }
-  const releaseAt = Math.max(gate.pausedUntil, gate.nextReleaseAt);
   gate.timer = setTimeout(() => {
     const waiter = takeNext(gate);
     gate.served.set(waiter.key, Date.now());
-    gate.nextReleaseAt = Date.now() + RELEASE_GAP_MS;
+    markSent(gate);
     waiter.settle("ready");
-  }, Math.max(0, releaseAt - Date.now()));
+  }, Math.max(0, gate.blockedUntil - Date.now()));
 }
 
-// Records an upstream 429. `startedAt` is when that request was sent: requests already in
-// flight when the pause began report the same episode and must not lengthen it.
-export function pauseGate(connectionId, startedAt) {
+// Records an upstream 429 for a request sent at `sentAt`. Requests already in flight when
+// the pause began belong to the same rejection and must not restart it.
+export function pauseGate(connectionId, sentAt, retryAfterMs = 0) {
   const gate = getGate(connectionId);
+  if (sentAt <= gate.pausedAt) return;
   const now = Date.now();
-  if (startedAt <= gate.pausedAt) return;
-  const sameEpisode = now - gate.pausedUntil < EPISODE_RESET_MS;
-  gate.pauseMs = sameEpisode ? Math.min(gate.pauseMs * 2, PAUSE_MAX_MS) : PAUSE_BASE_MS;
+  const pauseMs = retryAfterMs > 0 && retryAfterMs <= MAX_RETRY_AFTER_MS ? retryAfterMs : setting("CODEX_QUEUE_PAUSE_MS", DEFAULT_PAUSE_MS);
+  gate.episode ??= { startedAt: now, probes: 0 };
   gate.pausedAt = now;
-  gate.pausedUntil = now + gate.pauseMs;
+  gate.blockedUntil = now + pauseMs;
+  schedule(gate);
+}
+
+// Records that upstream accepted a request sent at `sentAt`: the episode is over.
+export function resumeGate(connectionId, sentAt) {
+  const gate = gates.get(connectionId);
+  if (!gate?.episode || sentAt <= gate.pausedAt) return;
+  const { startedAt, probes } = gate.episode;
+  log.info("QUEUE", `rate limit cleared after ${((Date.now() - startedAt) / 1000).toFixed(1)}s | ${probes} probes | ${gate.waiting.length} waiting`);
+  gate.episode = null;
+  gate.blockedUntil = Date.now() + setting("CODEX_QUEUE_GAP_MS", DEFAULT_GAP_MS);
   schedule(gate);
 }
 
@@ -77,7 +102,11 @@ export function pauseGate(connectionId, startedAt) {
 export function waitForGate(connectionId, { key, deadline, signal }) {
   const gate = gates.get(connectionId);
   if (signal?.aborted) return "aborted";
-  if (!gate || (gate.waiting.length === 0 && Date.now() >= Math.max(gate.pausedUntil, gate.nextReleaseAt))) return "ready";
+  if (!gate) return "ready";
+  if (gate.waiting.length === 0 && Date.now() >= gate.blockedUntil) {
+    if (gate.episode) markSent(gate);
+    return "ready";
+  }
   if (Date.now() >= deadline) return "timeout";
 
   return new Promise((resolve) => {

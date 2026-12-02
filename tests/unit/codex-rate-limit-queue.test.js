@@ -36,7 +36,7 @@ vi.mock("@/sse/services/tokenRefresh.js", () => ({
 vi.mock("open-sse/handlers/chatCore.js", () => ({ handleChatCore: mocks.handleChatCore }));
 
 const { handleChat } = await import("../../src/sse/handlers/chat.js");
-const { pauseGate, waitForGate } = await import("../../src/sse/services/rateLimitGate.js");
+const { pauseGate, resumeGate, waitForGate } = await import("../../src/sse/services/rateLimitGate.js");
 
 const ok = () => ({ success: true, response: new Response("ok") });
 const fail = (status, error, extra = {}) => ({ success: false, status, error, response: new Response(error, { status }), ...extra });
@@ -55,6 +55,8 @@ beforeEach(() => {
   mocks.handleChatCore.mockReset();
   globalThis.__9rRateLimitGates.clear();
   vi.stubEnv("CODEX_QUEUE_MAX_WAIT_SECONDS", "60");
+  vi.stubEnv("CODEX_QUEUE_PAUSE_MS", "8000");
+  vi.stubEnv("CODEX_QUEUE_GAP_MS", "3000");
   mocks.getProviderCredentials.mockImplementation(async (_p, excluded) => (excluded.has("c1") ? null : { connectionId: "c1", connectionName: "acc" }));
 });
 afterEach(() => {
@@ -90,7 +92,8 @@ describe("handler", () => {
     const pending = send();
     await vi.advanceTimersByTimeAsync(61_000);
     expect((await pending).status).toBe(429);
-    expect(mocks.handleChatCore.mock.calls.length).toBeLessThanOrEqual(5);
+    expect(mocks.handleChatCore).toHaveBeenCalledTimes(8);
+    expect(mocks.markAccountUnavailable).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -134,6 +137,32 @@ describe("gate", () => {
     for (const key of ["a", "a", "a", "b"]) wait(key, order);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(order).toEqual(["a", "b", "a", "a"]);
+  });
+
+  it("keeps the same pause after a rejected probe, then drains quickly once one is accepted", async () => {
+    pauseGate("c", Date.now());
+    const order = [];
+    for (const key of ["a", "b", "c", "d"]) wait(key, order);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(order).toEqual(["a"]);
+    pauseGate("c", Date.now());
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(order).toEqual(["a", "b"]);
+    resumeGate("c", Date.now());
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(order).toEqual(["a", "b", "c", "d"]);
+  });
+
+  it("honours a short upstream Retry-After and ignores an absurd one", async () => {
+    const order = [];
+    pauseGate("c", Date.now(), 1_000);
+    wait("a", order);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(order).toEqual(["a"]);
+    pauseGate("c", Date.now(), 3_600_000);
+    wait("b", order);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(order).toEqual(["a", "b"]);
   });
 
   it("does not lengthen the pause for requests already in flight", async () => {
