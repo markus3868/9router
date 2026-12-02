@@ -1,6 +1,7 @@
 import { detectFormat, getTargetFormat, resolveTransport } from "../services/provider.js";
 import { translateRequest } from "../translator/index.js";
 import { applyThinking, extractThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
+import { capBodyEffort, capModelSuffix } from "../translator/concerns/effortCap.js";
 import { FORMATS } from "../translator/formats.js";
 import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
 import { createStreamController } from "../utils/streamHandler.js";
@@ -127,7 +128,16 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     }
   }
 
-  const upstreamModel = getModelUpstreamId(alias, model, body);
+  // Instance-wide effort ceiling (MAX_REASONING_EFFORT). Runs before the passthrough
+  // branch, which skips the translator, and after provider defaults are injected.
+  const cappedBody = capBodyEffort(body);
+  const cappedModel = capModelSuffix(model);
+  if (cappedBody !== body || cappedModel !== model) {
+    log?.info?.("THINK", `effort capped to ${process.env.MAX_REASONING_EFFORT} for ${provider}/${model}`);
+    body = cappedBody;
+  }
+
+  const upstreamModel = getModelUpstreamId(alias, cappedModel, body);
 
   // Per-request opt-out: client can bypass all token savers via header
   const tokenSaverEnabled = clientRawRequest?.headers?.[TOKEN_SAVER_HEADER]?.toLowerCase() !== "off";

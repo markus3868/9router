@@ -6,6 +6,7 @@ import {
   shouldRefreshCredentials,
 } from "../services/oauthCredentialManager.js";
 import { normalizeResponsesInput } from "../translator/formats/responsesApi.js";
+import { capEffort } from "../translator/concerns/effortCap.js";
 import { fetchImageAsBase64 } from "../translator/concerns/image.js";
 import { getModelUpstreamId, getProviderModels } from "../config/providerModels.js";
 import { getThinkingLevels } from "../providers/thinkingLevels.js";
@@ -522,6 +523,8 @@ export class CodexExecutor extends BaseExecutor {
       body.reasoning.effort = normalizeReasoningEffort(body.model, body.reasoning.effort);
       if (!responsesLite && !body.reasoning.summary) body.reasoning.summary = "auto";
     }
+    // Last mile: "-xhigh" model ids and translated budgets only become a level here.
+    body.reasoning.effort = capEffort(body.reasoning.effort);
     if (responsesLite) body.reasoning.context = "all_turns";
     delete body.reasoning_effort;
 
