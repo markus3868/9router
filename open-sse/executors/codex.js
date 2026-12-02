@@ -292,7 +292,8 @@ export class CodexExecutor extends BaseExecutor {
     // Retry loop for SSE-level overloaded errors (200 OK body contains event: error)
     // Reuses 503 retry config — same semantic: upstream temporarily unavailable
     const retryConfig = { ...DEFAULT_RETRY_CONFIG, ...this.config.retry };
-    const { attempts, delayMs } = resolveRetryEntry(retryConfig[503]);
+    const { attempts: defaultAttempts, delayMs } = resolveRetryEntry(retryConfig[503]);
+    const attempts = args.overloadRetries ?? defaultAttempts;
     let attempt = 0;
     while (true) {
       const result = await super.execute(args);

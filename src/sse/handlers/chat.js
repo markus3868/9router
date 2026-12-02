@@ -29,6 +29,7 @@ import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
+import { forgetStepDown, getStepDownChain, isStepDownEnabled, recallStepDown, rememberStepDown, withoutReasoningItems } from "../services/modelStepDown.js";
 import { gateDepth, getQueueMaxWaitMs, isWaitableRateLimit, pauseGate, resumeGate, waitForGate } from "../services/rateLimitGate.js";
 
 /**
@@ -200,13 +201,60 @@ export async function handleChat(request, clientRawRequest = null) {
     });
   }
 
-  return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null);
+  return handleWithStepDown(body, modelStr, clientRawRequest, request, apiKey, keyAccess, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null);
+}
+
+/**
+ * Single model request that steps down to a lower Codex model while the requested one is
+ * overloaded. Any other outcome, or a model with no configured fallback, is returned as-is.
+ */
+async function handleWithStepDown(body, modelStr, clientRawRequest, request, apiKey, keyAccess, requestedModel) {
+  const { provider, model } = await getModelInfo(modelStr);
+  const chain = provider ? getStepDownChain(provider, model) : [model];
+  if (chain.length === 1) return handleSingleModelChat(body, modelStr, clientRawRequest, request, apiKey, requestedModel);
+
+  const targets = chain.map((id, i) => (i === 0 ? modelStr : `${provider}/${id}`));
+  const allowed = await filterAdapterModels(keyAccess, targets, [modelStr]);
+  const lower = recallStepDown(apiKey, model);
+  const start = Math.max(0, allowed.indexOf(lower));
+  const order = [...allowed.slice(start), ...allowed.slice(0, start)];
+
+  let firstFailure = null;
+  for (const target of order) {
+    const isRequested = target === modelStr;
+    const attempt = { overloaded: false };
+    const send = (b) => handleSingleModelChat(b, target, clientRawRequest, request, apiKey, isRequested ? requestedModel : null, attempt);
+    // The core mutates nested fields; every attempt starts from the client's body.
+    let response = await send(structuredClone(body));
+    if (response.status === 400 && /encrypted_content/i.test(await response.clone().text())) {
+      const stripped = withoutReasoningItems(body);
+      if (stripped) {
+        log.warn("STEPDOWN", `${target} rejected reasoning from another model, resending without it`);
+        response = await send(structuredClone(stripped));
+      }
+    }
+    if (response.ok) {
+      if (!isRequested && target !== lower) {
+        rememberStepDown(apiKey, model, target);
+        log.warn("STEPDOWN", `${apiKey ? log.maskKey(apiKey) : "local"} | ${modelStr} overloaded → ${target} for 5 min`);
+      }
+      return response;
+    }
+    if (target === lower) forgetStepDown(apiKey, model);
+    // Only an overloaded requested model justifies trying a different one.
+    if (isRequested && !attempt.overloaded) return response;
+    if (isRequested || !firstFailure) firstFailure = response;
+    // 429 is account-wide, so another model would only queue again.
+    if (response.status === HTTP_STATUS.RATE_LIMITED || request?.signal?.aborted) break;
+  }
+  return firstFailure;
 }
 
 /**
  * Handle single model chat request
+ * @param {object|null} attempt - Set `overloaded` when upstream itself answered 503
  */
-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null) {
+async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, attempt = null) {
   const modelInfo = await getModelInfo(modelStr);
 
   // If provider is null, this might be a combo name - check and handle
@@ -295,6 +343,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   const queueMaxWaitMs = getQueueMaxWaitMs(provider);
   const queueDeadline = Date.now() + queueMaxWaitMs;
   let rateLimitedResponse = null;
+  const stepDownEnabled = isStepDownEnabled(provider);
 
   while (true) {
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
@@ -347,6 +396,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     const chatSettings = await getSettings();
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
     const sentAt = Date.now();
+    if (attempt) attempt.overloaded = false;
     const result = await handleChatCore({
       // The core mutates nested fields; a queued retry must start from the client's body.
       body: { ...(queueMaxWaitMs > 0 ? structuredClone(body) : body), model: `${provider}/${model}` },
@@ -377,6 +427,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       pxpipeTransform: chatSettings.pxpipeEnabled ? await getPxpipeTransform() : null,
       onPxpipeEvent: appendPxpipeEvent,
       providerThinking,
+      // Each in-place 503 retry is another hit on the same account; stepping down replaces them.
+      overloadRetries: stepDownEnabled ? 1 : null,
       // Per-provider user overrides (custom headers / connect timeout) from settings
       providerOverrides: (chatSettings.providerOverrides || {})[provider] || null,
       // Detect source format by endpoint + body
@@ -407,6 +459,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       continue;
     }
 
+    // Overload belongs to the model, not the account: no lock, so other keys keep trying.
+    const overloaded = stepDownEnabled && result.status === HTTP_STATUS.SERVICE_UNAVAILABLE;
+    if (attempt) attempt.overloaded = overloaded;
+
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
     let quotaResetMs = null;
     let resetsAtMs = result.resetsAtMs;
@@ -420,7 +476,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     // Exhausted Antigravity model is blocked only in RAM cache until upstream resetAt.
     // Do not persist a modelLock_* for this path.
-    const shouldFallback = provider === "antigravity" && quotaResetMs
+    const shouldFallback = overloaded || (provider === "antigravity" && quotaResetMs)
       ? true
       : (await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs)).shouldFallback;
 
