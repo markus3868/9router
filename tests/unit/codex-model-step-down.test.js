@@ -156,3 +156,15 @@ it("behaves as before when unset", async () => {
   expect(mocks.handleChatCore.mock.calls[0][0].overloadRetries).toBeNull();
   expect(mocks.markAccountUnavailable).toHaveBeenCalledTimes(1);
 });
+
+it("tries several targets of one model in order, then those of its targets", async () => {
+  const { getStepDownChain } = await import("../../src/sse/services/modelStepDown.js");
+  vi.stubEnv("CODEX_MODEL_FALLBACKS", "gpt-6-sol:gpt-6.1-terra,gpt-6.1-terra:gpt-6.2-sol,gpt-6.1-terra:gpt-6.1-sol,gpt-6.2-sol:gpt-6.1-terra,gpt-6.2-sol:gpt-6.1-sol");
+  expect(getStepDownChain("codex", "gpt-6.1-terra")).toEqual(["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.1-sol"]);
+  expect(getStepDownChain("codex", "gpt-6.2-sol(high)")).toEqual(["gpt-6.2-sol(high)", "gpt-6.1-terra(high)", "gpt-6.1-sol(high)"]);
+  expect(getStepDownChain("codex", "gpt-6-sol")).toEqual(["gpt-6-sol", "gpt-6.1-terra", "gpt-6.2-sol"]);
+  expect(getStepDownChain("codex", "gpt-6.2-astra")).toEqual(["gpt-6.2-astra"]);
+  overload("gpt-6.1-terra", "gpt-6.2-sol");
+  expect((await send("a")).status).toBe(200);
+  expect(modelsTried()).toEqual(["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.1-sol"]);
+});

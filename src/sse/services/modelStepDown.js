@@ -1,5 +1,6 @@
 // Per-API-key model step-down while a Codex model is overloaded (503).
 // Opt-in through CODEX_MODEL_FALLBACKS, e.g. "gpt-6.2-sol:gpt-6.1-sol,gpt-6.1-sol:gpt-6-sol".
+// Repeat a model to list several targets for it, in order of preference.
 // A key that was stepped down stays on the lower model for a while, so a conversation does
 // not flip between models (and prompt caches) on every turn. Other keys are unaffected.
 
@@ -10,24 +11,28 @@ const REMEMBER_MS = 5 * 60 * 1000;
 const remembered = (globalThis.__9rModelStepDown ??= new Map());
 
 function getFallbackMap() {
-  const pairs = (process.env.CODEX_MODEL_FALLBACKS || "").split(",").map((pair) => pair.split(":").map((id) => id.trim()));
-  return new Map(pairs.filter(([from, to]) => from && to));
+  const fallbacks = new Map();
+  for (const pair of (process.env.CODEX_MODEL_FALLBACKS || "").split(",")) {
+    const [from, to] = pair.split(":").map((id) => id.trim());
+    if (from && to) fallbacks.set(from, [...(fallbacks.get(from) || []), to]);
+  }
+  return fallbacks;
 }
 
 export const isStepDownEnabled = (provider) => provider === "codex" && getFallbackMap().size > 0;
 
-// Returns [model, lower, lowerStill]; just [model] when nothing is configured for it.
+// Returns [model, first, second]: the model's own targets, then those of its targets.
+// Just [model] when nothing is configured for it.
 export function getStepDownChain(provider, model) {
   if (provider !== "codex") return [model];
   const fallbacks = getFallbackMap();
   const [, base, suffix] = model.match(/^(.*?)(?:\[[^\]]+\])?(\([^()]+\))?$/);
-  const ids = [base];
-  while (ids.length <= MAX_STEPS) {
-    const next = fallbacks.get(ids.at(-1));
-    if (!next || ids.includes(next)) break;
-    ids.push(next);
+  const ids = new Set([base]);
+  // A Set visits entries added while iterating, so this walks targets breadth-first.
+  for (const id of ids) {
+    for (const target of fallbacks.get(id) || []) ids.add(target);
   }
-  return [model, ...ids.slice(1).map((id) => id + (suffix || ""))];
+  return [model, ...[...ids].slice(1, MAX_STEPS + 1).map((id) => id + (suffix || ""))];
 }
 
 const memoryKey = (apiKey, model) => `${apiKey || "local"}|${model}`;
