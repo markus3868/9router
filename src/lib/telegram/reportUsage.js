@@ -21,6 +21,8 @@ export async function getTelegramReportUsageSummary(period = "today", now = new 
   const startIso = start.toISOString();
   const endIso = now.toISOString();
   const files = [...new Set([DATA_FILE, ...peers.map((dir) => path.resolve(dir, "db/data.sqlite"))])];
+  // The primary DB owns the per-key model config that every instance follows.
+  const forcedModels = new Map();
   const visited = new Set();
   const seenRequests = new Set();
   const users = new Map();
@@ -40,7 +42,7 @@ export async function getTelegramReportUsageSummary(period = "today", now = new 
       db = await openReadOnlyDatabase(canonical);
       db.exec("PRAGMA busy_timeout = 1000; BEGIN");
       keys = db.prepare(
-        "SELECT key, name, telegramUserId, updatedAt FROM apiKeys WHERE source = 'telegram'"
+        "SELECT * FROM apiKeys WHERE source = 'telegram'"
       ).all();
       rows = db.prepare(
         `SELECT u.id, u.timestamp, u.apiKey, u.provider, u.model, u.connectionId,
@@ -60,6 +62,7 @@ export async function getTelegramReportUsageSummary(period = "today", now = new 
     for (const key of keys) {
       const identity = key.telegramUserId ? `telegram:${key.telegramUserId}` : `key:${key.key}`;
       keyUsers.set(key.key, identity);
+      if (file === DATA_FILE && key.forcedModel) forcedModels.set(identity, key.forcedModel);
       const previous = users.get(identity);
       if (!previous || (key.updatedAt || "") > (previous.updatedAt || "")) {
         users.set(identity, key);
@@ -96,11 +99,16 @@ export async function getTelegramReportUsageSummary(period = "today", now = new 
       const item = usage.get(identity) || {
         cost: 0, promptTokens: 0, completionTokens: 0,
         totalTokens: 0, requests: 0, lastUsed: row.timestamp,
-        models: new Set(),
+        models: new Set(), lastModel: null, lastModelAt: "",
       };
       if (row.model) {
         const alias = getProviderAlias(row.provider);
-        item.models.add(alias && !row.model.startsWith(`${alias}/`) ? `${alias}/${row.model}` : row.model);
+        const model = alias && !row.model.startsWith(`${alias}/`) ? `${alias}/${row.model}` : row.model;
+        item.models.add(model);
+        if (row.timestamp >= item.lastModelAt) {
+          item.lastModel = model;
+          item.lastModelAt = row.timestamp;
+        }
       }
       item.cost += row.cost || 0;
       item.promptTokens += promptTokens;
@@ -114,9 +122,11 @@ export async function getTelegramReportUsageSummary(period = "today", now = new 
   }
 
   if (!sourceCount) throw new Error("Telegram report usage sources unavailable");
-  const items = [...usage].map(([identity, item]) => ({
+  const items = [...usage].map(([identity, { lastModel, lastModelAt, ...item }]) => ({
     ...item,
     models: [...item.models].sort(),
+    // Configured model when the key has one, else the model of its latest request.
+    activeModel: forcedModels.get(identity) || lastModel,
     name: users.get(identity)?.name || null,
     telegramUserId: users.get(identity)?.telegramUserId || null,
   }));

@@ -117,6 +117,21 @@ describe("multi-instance Telegram reports", () => {
     expect(summary.totalRequests).toBe(6);
   });
 
+  it("marks the primary key's configured model, else the latest model used", async () => {
+    const peer = database("peer", [key(), key("secret-b", "456", "bob")], [
+      request({ model: "gpt-6-sol" }),
+      request({ id: 2, apiKey: "secret-b", model: "gpt-6.1-sol", timestamp: "2026-11-05T01:00:00.000Z" }),
+      request({ id: 3, apiKey: "secret-b", model: "gpt-6.2-sol", timestamp: "2026-11-05T02:00:00.000Z" }),
+    ]);
+    const primary = new DatabaseSync(mocks.dataFile);
+    primary.exec("ALTER TABLE apiKeys ADD COLUMN forcedModel TEXT");
+    primary.prepare("UPDATE apiKeys SET forcedModel = ? WHERE telegramUserId = ?").run("cx/gpt-6.1-terra", "123");
+    primary.close();
+    vi.stubEnv("TELEGRAM_REPORT_DATA_DIRS", peer);
+    const byName = Object.fromEntries((await summarize()).items.map((item) => [item.name, item.activeModel]));
+    expect(byName).toEqual({ alice: "cx/gpt-6.1-terra", bob: "cx/gpt-6.2-sol" });
+  });
+
   it("does not discard independent rows with colliding clone row IDs", async () => {
     const peer = database("peer", [key()], [
       request({ timestamp: "2026-11-04T17:00:00.001Z" }),

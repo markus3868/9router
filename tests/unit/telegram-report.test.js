@@ -75,8 +75,8 @@ describe("telegram report builder", () => {
     expect(report).not.toContain("Workspace A");
     expect(report).not.toContain("- github /");
     expect(report).toContain("<b>Key usage (Today)</b>:");
-    expect(report).toContain("user1: 300 tokens - cx/gpt-5.4, ds/deepseek-v4-flash");
-    expect(report).toContain("user11: 70 tokens - cx/gpt-5.4-mini");
+    expect(report).toContain("user1: 300 tokens - 5.4, deepseek-v4-flash");
+    expect(report).toContain("user11: 70 tokens - 5.4-mini");
     expect(report).not.toContain("$");
     expect(report).not.toContain("Model:");
     expect(report).not.toContain("As of:");
@@ -171,7 +171,7 @@ describe("telegram report builder", () => {
         { name: "bob", totalTokens: 1, share: 0.5 },
       ],
     }).join("\n");
-    expect(text).toContain("&lt;alice&gt;: 1 tokens - cx/&lt;model&gt;&amp;test");
+    expect(text).toContain("&lt;alice&gt;: 1 tokens - &lt;model&gt;&amp;test");
     expect(text).toContain("bob: 1 tokens - unknown");
     expect(text).not.toContain("<model>");
   });
@@ -186,8 +186,17 @@ describe("telegram report builder", () => {
       }],
     })).toEqual([
       `<b>Key usage (${period})</b>:`,
-      "nhatanhdh: 181,192,408 tokens - cx/gpt-6-luna",
+      "nhatanhdh: 181,192,408 tokens - 6-luna",
     ]);
+  });
+
+  it("shortens model names and marks the active model", async () => {
+    const { __test__ } = await loadReportModule();
+    const models = ["cx/gpt-6.1-sol", "cx/gpt-6.1-terra", "codex/gpt-6.1-terra", "cx/gpt-6.2-sol"];
+    expect(__test__.formatModels({ models, activeModel: "cx/gpt-6.1-terra" })).toBe("6.1-sol, 6.1-terra*, 6.2-sol");
+    expect(__test__.formatModels({ models, activeModel: "cx/gpt-6-sol" })).toBe("6.1-sol, 6.1-terra, 6.2-sol, 6-sol*");
+    expect(__test__.formatModels({ models })).toBe("6.1-sol, 6.1-terra, 6.2-sol");
+    expect(__test__.formatModels({ models: [] })).toBe("unknown");
   });
 
   it("adjusts weekly quota by remaining workday budget and buffer", async () => {

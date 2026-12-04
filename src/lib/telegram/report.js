@@ -254,6 +254,20 @@ function buildQuotaLine(snapshot) {
   return `<b>Quota Remaining Today</b>: ${item.remaining}% (${escapeHtml(item.quotaName)}, reset ${escapeHtml(item.resetIn)})`;
 }
 
+// "cx/gpt-6.1-terra" → "6.1-terra".
+function shortModelName(model) {
+  return String(model).replace(/^[^/]+\//, "").replace(/^gpt-/, "");
+}
+
+// Short model names, the active one marked with "*" (appended when not used in the period).
+function formatModels(item) {
+  const names = [...new Set((item.models || []).map(shortModelName))];
+  const active = item.activeModel ? shortModelName(item.activeModel) : null;
+  if (active && !names.includes(active)) names.push(active);
+  if (!names.length) return "unknown";
+  return names.map((name) => (name === active ? `${name}*` : name)).join(", ");
+}
+
 function buildUsageLines(summary) {
   const lines = [`<b>Key usage (${escapeHtml(summary.period)})</b>:`];
   if (summary.sourceCount) {
@@ -270,7 +284,7 @@ function buildUsageLines(summary) {
 
   for (const item of summary.items) {
     const name = escapeHtml(item.name || item.telegramUserId || "unknown");
-    const models = escapeHtml(item.models?.join(", ") || "unknown");
+    const models = escapeHtml(formatModels(item));
     lines.push(`${name}: ${formatInteger(item.totalTokens)} tokens - ${models}`);
   }
 
@@ -296,6 +310,7 @@ export const __test__ = {
   TOP_LOW_QUOTAS_LIMIT,
   buildQuotaLine,
   buildUsageLines,
+  formatModels,
   escapeHtml,
   formatSharePercentage,
   formatUsd,
