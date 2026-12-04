@@ -240,27 +240,18 @@ async function getQuotaSnapshot(now = new Date()) {
   return g.quotaSnapshotPromise;
 }
 
+// One line only: account names and emails are never shown to Telegram users.
+// With several accounts the lowest remaining quota stands for the whole pool.
 function buildQuotaLine(snapshot) {
   if (!snapshot.lowest.length) {
     return "<b>Quota Remaining Today</b>: unavailable";
   }
 
-  if (snapshot.lowest.length === 1) {
-    const item = snapshot.lowest[0];
-    if (item.isAdjusted) {
-      return `<b>Quota Remaining Today</b>: ${item.remaining}%`;
-    }
-    return `<b>Quota Remaining Today</b>: ${item.remaining}% (${escapeHtml(item.quotaName)}, reset ${escapeHtml(item.resetIn)})`;
+  const item = snapshot.lowest[0];
+  if (item.isAdjusted) {
+    return `<b>Quota Remaining Today</b>: ${item.remaining}%`;
   }
-
-  return [
-    "<b>Quota Remaining Today</b>:",
-    ...snapshot.lowest.map((item) => (
-      item.isAdjusted
-        ? `- ${escapeHtml(item.label)}: ${item.remaining}%`
-        : `- ${escapeHtml(item.label)}: ${item.remaining}% (${escapeHtml(item.quotaName)}, reset ${escapeHtml(item.resetIn)})`
-    )),
-  ].join("\n");
+  return `<b>Quota Remaining Today</b>: ${item.remaining}% (${escapeHtml(item.quotaName)}, reset ${escapeHtml(item.resetIn)})`;
 }
 
 function buildUsageLines(summary) {

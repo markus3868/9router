@@ -70,9 +70,10 @@ describe("telegram report builder", () => {
     const { buildTelegramReport } = await loadReportModule();
     const report = await buildTelegramReport("today", new Date("2026-05-22T02:30:00.000Z"));
 
-    expect(report).toContain("<b>Quota Remaining Today</b>:");
-    expect(report).toContain("- github / alice@example.com: 5%");
-    expect(report).toContain("- codex / Workspace A: 50%");
+    expect(report.split("\n")[0]).toMatch(/^<b>Quota Remaining Today<\/b>: 5%/);
+    expect(report).not.toContain("alice@example.com");
+    expect(report).not.toContain("Workspace A");
+    expect(report).not.toContain("- github /");
     expect(report).toContain("<b>Key usage (Today)</b>:");
     expect(report).toContain("user1: 300 tokens - cx/gpt-5.4, ds/deepseek-v4-flash");
     expect(report).toContain("user11: 70 tokens - cx/gpt-5.4-mini");
